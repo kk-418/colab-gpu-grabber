@@ -229,6 +229,19 @@ class GpuMonitor:
         error_count = 0
 
         for sess in target_sessions:
+            if config.dedupe_window_seconds > 0:
+                latest_ts = self._store.latest_sample_ts(sess.name)
+                if (
+                    latest_ts is not None
+                    and (recorded_at_ts - latest_ts) < config.dedupe_window_seconds
+                ):
+                    if not self._quiet:
+                        self._console.print(
+                            f"[dim]{self._log_prefix}{sess.name} 距上次采样不足 "
+                            f"{config.dedupe_window_seconds:.0f}s，跳过重复探测。[/dim]"
+                        )
+                    continue
+
             key = (sess.name, sess.endpoint)
             prefer_exec = key in self._prefer_exec_keys
             result = self._runner.query_gpu_metrics(
@@ -329,10 +342,12 @@ class BackgroundGpuMonitor:
         console: Console | None = None,
         log_prefix: str = "[monitor] ",
         quiet: bool = False,
+        stop_timeout: float = 5.0,
     ) -> None:
         self._stop_event = threading.Event()
         self._config = config
         self._console = console or Console()
+        self._stop_timeout = stop_timeout
         self._monitor = GpuMonitor(
             runner,
             store,
@@ -372,4 +387,4 @@ class BackgroundGpuMonitor:
         return self
 
     def __exit__(self, *args: object) -> None:
-        self.stop()
+        self.stop(timeout=self._stop_timeout)

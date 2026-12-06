@@ -405,3 +405,43 @@ class GpuMetricsStore:
                     (cutoff_ts,),
                 )
                 return cursor.rowcount
+
+    def list_sessions(self) -> list[str]:
+        """Return distinct recorded session names sorted ascending."""
+        with contextlib.closing(self._connect()) as conn:
+            with conn:
+                cursor = conn.execute(
+                    "SELECT DISTINCT session_name FROM gpu_load_samples "
+                    "ORDER BY session_name ASC"
+                )
+                rows = cast(list[tuple[object, ...]], cursor.fetchall())
+        return [_to_str(row[0]) for row in rows if _to_str(row[0]).strip()]
+
+    def latest_sample_ts(self, session_name: str) -> int | None:
+        """Return the latest recorded epoch timestamp for `session_name`."""
+        with contextlib.closing(self._connect()) as conn:
+            with conn:
+                cursor = conn.execute(
+                    "SELECT MAX(recorded_at_ts) FROM gpu_load_samples "
+                    "WHERE session_name = ?",
+                    (session_name.strip(),),
+                )
+                row = cast(tuple[object, ...] | None, cursor.fetchone())
+        if row is None:
+            return None
+        return _to_optional_int(row[0])
+
+    def latest_ok_sample(
+        self,
+        *,
+        session_name: str | None = None,
+        since_ts: int | None = None,
+    ) -> GpuLoadSample | None:
+        """Return the newest OK sample matching the optional filter."""
+        rows = self.list_samples(
+            session_name=session_name,
+            since_ts=since_ts,
+            limit=1,
+            include_errors=False,
+        )
+        return rows[0] if rows else None

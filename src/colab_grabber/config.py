@@ -225,6 +225,7 @@ class MonitorConfig:
     retention_days: int | None = None
     max_samples: int | None = None
     initial_delay_seconds: float = 0.0
+    dedupe_window_seconds: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.all_sessions and not self.session_name.strip():
@@ -243,3 +244,5 @@ class MonitorConfig:
             raise ValueError("max_samples must be > 0 when provided.")
         if self.initial_delay_seconds < 0:
             raise ValueError("initial_delay_seconds must be >= 0.")
+        if self.dedupe_window_seconds < 0:
+            raise ValueError("dedupe_window_seconds must be >= 0.")

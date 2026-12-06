@@ -212,6 +212,52 @@ def test_monitor_config_validation() -> None:
         MonitorConfig(probe_timeout_seconds=0)
     with pytest.raises(ValueError, match="initial_delay_seconds"):
         MonitorConfig(initial_delay_seconds=-1.0)
+    with pytest.raises(ValueError, match="dedupe_window_seconds"):
+        MonitorConfig(dedupe_window_seconds=-0.5)
+
+
+def test_gpu_monitor_skips_when_within_dedupe_window(tmp_path: Path) -> None:
+    store = GpuMetricsStore(tmp_path / "dedupe.db")
+    sess = SessionInfo(
+        name="qwen4-a100-hm",
+        endpoint="ep-1",
+        hardware="A100",
+        shape="High-RAM",
+        variant="GPU",
+    )
+    runner = _FakeMonitorRunner(sessions=[sess])
+    t0 = datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)
+    store.record_samples(
+        [
+            GpuLoadSample(
+                recorded_at="2026-12-06T11:59:30Z",
+                recorded_at_ts=int((t0 - timedelta(seconds=30)).timestamp()),
+                session_name="qwen4-a100-hm",
+                utilization_gpu_pct=20.0,
+                status=MonitorSampleStatusEnum.OK.value,
+            )
+        ]
+    )
+
+    monitor = GpuMonitor(
+        runner,
+        store,
+        console=_silent_console(),
+        now_fn=lambda: t0,
+        quiet=True,
+    )
+    skipped_tick = monitor.collect_once(
+        MonitorConfig(session_name="auto", dedupe_window_seconds=48.0)
+    )
+    assert skipped_tick.target_sessions == 1
+    assert skipped_tick.written_rows == 0
+    assert runner.query_calls == []
+
+    forced_tick = monitor.collect_once(
+        MonitorConfig(session_name="auto", dedupe_window_seconds=0.0)
+    )
+    assert forced_tick.written_rows == 1
+    assert len(runner.query_calls) == 1
 
 
 def test_gpu_monitor_collect_once_remembers_exec_fallback_and_records_errors(

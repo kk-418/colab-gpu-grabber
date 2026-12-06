@@ -4,6 +4,7 @@ import json
 import time
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -31,6 +32,8 @@ from colab_grabber.constants import (
     DEFAULT_METRICS_HOURS,
     DEFAULT_METRICS_LIMIT,
     DEFAULT_MIN_CU,
+    DEFAULT_MONITOR_API_HOST,
+    DEFAULT_MONITOR_API_PORT,
     DEFAULT_MONITOR_INTERVAL_SECONDS,
     DEFAULT_MONITOR_PROBE_TIMEOUT_SECONDS,
     DEFAULT_QWEN4_MODEL,
@@ -63,6 +66,11 @@ from colab_grabber.runner import (
     ColabCliRunner,
     GpuHardwareInfo,
     resolve_active_session,
+)
+from colab_grabber.server import (
+    MonitorServerConfig,
+    build_server_monitor_config,
+    run_monitor_server,
 )
 from colab_grabber.workflow_console import (
     disable_workflow_console_credential,
@@ -1122,6 +1130,104 @@ def status(
             sess.endpoint,
         )
     _console.print(table)
+
+
+def _discover_web_dist_dir() -> Path | None:
+    repo_root = Path(__file__).resolve().parents[2]
+    dist_dir = repo_root / "web" / "dist"
+    if (dist_dir / "index.html").is_file():
+        return dist_dir
+    return None
+
+
+@app.command()
+def serve(
+    host: Annotated[
+        str,
+        typer.Option("--host", help="HTTP 服务绑定地址"),
+    ] = DEFAULT_MONITOR_API_HOST,
+    port: Annotated[
+        int,
+        typer.Option("-p", "--port", help="HTTP 服务监听端口"),
+    ] = DEFAULT_MONITOR_API_PORT,
+    session: Annotated[
+        str,
+        typer.Option(
+            "-s",
+            "--session",
+            help="后台采集目标会话（auto 表示自动选择当前活跃 GPU 会话）",
+        ),
+    ] = AUTO_SESSION_KEYWORD,
+    all_sessions: Annotated[
+        bool,
+        typer.Option(
+            "--all-sessions/--no-all-sessions",
+            help="后台轮询所有活跃 GPU 会话",
+        ),
+    ] = False,
+    interval: Annotated[
+        float,
+        typer.Option(
+            "-i",
+            "--interval",
+            help=f"后台采集间隔秒数 (>= {MIN_MONITOR_INTERVAL_SECONDS:.0f}s)",
+        ),
+    ] = DEFAULT_MONITOR_INTERVAL_SECONDS,
+    collect: Annotated[
+        bool,
+        typer.Option(
+            "--collect/--no-collect",
+            help="是否在后台定时采集 GPU 负载写入 SQLite",
+        ),
+    ] = True,
+    retention_days: Annotated[
+        int | None,
+        typer.Option("--retention-days", help="自动清理 N 天前的历史记录"),
+    ] = None,
+    probe_timeout: Annotated[
+        float,
+        typer.Option("--probe-timeout", help="单次远端 nvidia-smi 查询超时秒数"),
+    ] = DEFAULT_MONITOR_PROBE_TIMEOUT_SECONDS,
+    db_path: Annotated[
+        str | None,
+        typer.Option("--db-path", help="SQLite 数据库路径"),
+    ] = None,
+    colab_bin: Annotated[
+        str | None,
+        typer.Option("--colab-bin", help="显式指定 colab CLI 可执行文件路径"),
+    ] = None,
+) -> None:
+    """启动本地 GPU 监控 HTTP API 服务（供 Web 面板与 RunDeck 使用）。"""
+    resolved_db = resolve_metrics_db_path(db_path)
+    try:
+        monitor_cfg = (
+            build_server_monitor_config(
+                session_name=session,
+                all_sessions=all_sessions,
+                interval_seconds=interval,
+                probe_timeout_seconds=probe_timeout,
+                db_path=resolved_db,
+                retention_days=retention_days,
+            )
+            if collect
+            else None
+        )
+        server_cfg = MonitorServerConfig(
+            host=host,
+            port=port,
+            db_path=resolved_db,
+            collect=collect,
+            monitor_config=monitor_cfg,
+            static_dir=_discover_web_dist_dir(),
+        )
+    except ValueError as exc:
+        _console.print(f"[red]参数错误: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+    runner = _create_runner(colab_bin)
+    code = run_monitor_server(runner, server_cfg, console=_console)
+    if code != 0:
+        raise typer.Exit(code=code)
 
 
 @app.command()

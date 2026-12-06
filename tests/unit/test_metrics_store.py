@@ -190,3 +190,46 @@ def test_metrics_store_summarize_and_prune(tmp_path: Path) -> None:
     assert deleted == 1
     remaining = store.list_samples(limit=10)
     assert [row.recorded_at_ts for row in remaining] == [1120, 1060]
+
+
+def test_metrics_store_sessions_and_latest_queries(tmp_path: Path) -> None:
+    store = GpuMetricsStore(tmp_path / "latest.db")
+    assert store.list_sessions() == []
+    assert store.latest_sample_ts("s1") is None
+    assert store.latest_ok_sample() is None
+
+    store.record_samples(
+        [
+            GpuLoadSample(
+                recorded_at="2026-12-06T10:00:00Z",
+                recorded_at_ts=2000,
+                session_name="beta",
+                utilization_gpu_pct=42.0,
+                status=MonitorSampleStatusEnum.OK.value,
+            ),
+            GpuLoadSample(
+                recorded_at="2026-12-06T10:01:00Z",
+                recorded_at_ts=2060,
+                session_name="alpha",
+                utilization_gpu_pct=77.0,
+                status=MonitorSampleStatusEnum.OK.value,
+            ),
+            GpuLoadSample(
+                recorded_at="2026-12-06T10:02:00Z",
+                recorded_at_ts=2120,
+                session_name="alpha",
+                status=MonitorSampleStatusEnum.ERROR.value,
+                error_message="probe failed",
+            ),
+        ]
+    )
+
+    assert store.list_sessions() == ["alpha", "beta"]
+    assert store.latest_sample_ts("alpha") == 2120
+    assert store.latest_sample_ts("beta") == 2000
+    assert store.latest_sample_ts("missing") is None
+
+    latest_ok = store.latest_ok_sample(session_name="alpha")
+    assert latest_ok is not None
+    assert latest_ok.recorded_at_ts == 2060
+    assert latest_ok.utilization_gpu_pct == pytest.approx(77.0)

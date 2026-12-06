@@ -1,0 +1,8 @@
+{
+  "name": "colab-monitor-api",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "export PATH=\"$HOME/.local/bin:$PATH\" PYTHONUNBUFFERED=1 && exec uv run --project .. colab-grab serve --host 127.0.0.1 --port 8788"
+  }
+}

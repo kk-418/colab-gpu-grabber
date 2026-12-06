@@ -95,6 +95,14 @@ colab-grab monitor --all-sessions -i 60 --retention-days 30
 colab-grab metrics
 colab-grab metrics -s qwen4-a100-hm --hours 12 -n 50
 colab-grab metrics --json
+
+# 启动本地监控 HTTP API 服务（默认 127.0.0.1:8788，含每分钟后台采集与去重）
+colab-grab serve
 ```
+
+- **HTTP 接口**：`GET /api/v1/health`、`GET /api/v1/metrics`、`GET /api/v1/live`、`POST /api/v1/sample`。
+- **RunDeck 自动发现与一键启动**：仓库内置 [monitor-api/.rundeck.yml](monitor-api/.rundeck.yml) 与 [web/.rundeck.yml](web/.rundeck.yml)。在 RunDeck 的 `colab-gpu-grabber` 分组点击「重新扫描」即可自动发现并启动：
+  - `colab-monitor-api`（`:8788`，运行 `colab-grab serve`）
+  - `colab-monitor-web`（`:5178`，Vite + React + ECharts 实时 GPU 遥测面板）
 
 默认 SQLite 数据库路径为 `~/.local/share/colab-gpu-grabber/gpu_metrics.db`，可通过 `--db-path` 参数或环境变量 `COLAB_GRAB_DB_PATH` 覆盖。
