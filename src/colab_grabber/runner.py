@@ -1,5 +1,6 @@
 """Wrapper and output parsers around the official `google-colab-cli` (`colab`)."""
 
+import math
 import os
 import shutil
 import subprocess
@@ -13,12 +14,16 @@ from colab_grabber.constants import (
     AUTO_SESSION_KEYWORD,
     COLAB_BINARY_NAME,
     COLAB_FALLBACK_RELPATH,
+    DEFAULT_MONITOR_PROBE_TIMEOUT_SECONDS,
     ENV_COLAB_ASSIGN_RETRIES,
     ENV_COLAB_REQUEST_TIMEOUT,
     NBH_QUERY_PARAM_RE,
     NVIDIA_SMI_LINE_RE,
+    NVIDIA_SMI_METRICS_FIELDS,
+    NVIDIA_SMI_NA_TOKENS,
     RATE_LIMITED_PATTERNS,
     REJECTED_PATTERNS,
+    REMOTE_NVIDIA_SMI_EXEC_SCRIPT,
     SESSION_LINE_RE,
     SSH_ALREADY_ACTIVE_PATTERNS,
     SSH_DEFAULT_KEY_NAME,
@@ -33,6 +38,7 @@ from colab_grabber.enums import (
     HIGH_MEM_SUPPORTED_ACCELERATORS,
     AcceleratorEnum,
     AttemptOutcomeEnum,
+    ProbeTransportEnum,
 )
 
 
@@ -87,6 +93,43 @@ class GpuHardwareInfo:
     def memory_gb(self) -> float:
         """Return VRAM capacity in GiB rounded to 1 decimal place."""
         return round(self.memory_mib / 1024.0, 1)
+
+
+@dataclass(frozen=True)
+class GpuMetricSnapshot:
+    """Point-in-time GPU load metrics parsed from `nvidia-smi`."""
+
+    gpu_index: int
+    gpu_name: str
+    utilization_gpu_pct: float | None
+    utilization_memory_pct: float | None
+    memory_used_mib: float | None
+    memory_total_mib: float | None
+    temperature_c: float | None
+    power_draw_w: float | None
+    power_limit_w: float | None
+
+    @property
+    def memory_used_pct(self) -> float | None:
+        """Return VRAM usage percentage rounded to 2 decimal places."""
+        if (
+            self.memory_used_mib is None
+            or self.memory_total_mib is None
+            or self.memory_total_mib <= 0
+        ):
+            return None
+        return round(self.memory_used_mib / self.memory_total_mib * 100.0, 2)
+
+
+@dataclass(frozen=True)
+class GpuMetricsQueryResult:
+    """Result of probing GPU load metrics on a Colab runtime."""
+
+    ok: bool
+    gpus: tuple[GpuMetricSnapshot, ...]
+    transport: ProbeTransportEnum
+    ssh_conflict: bool = False
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -183,6 +226,74 @@ def parse_sessions_output(output: str) -> list[SessionInfo]:
     return sessions
 
 
+def _parse_optional_metric_float(raw: str) -> tuple[bool, float | None]:
+    """Parse a single `nvidia-smi` CSV numeric field, allowing N/A tokens."""
+    token = raw.strip()
+    if not token:
+        return False, None
+    if token.lower() in NVIDIA_SMI_NA_TOKENS:
+        return True, None
+    try:
+        value = float(token)
+    except ValueError:
+        return False, None
+    if not math.isfinite(value):
+        return False, None
+    return True, value
+
+
+def parse_gpu_metrics_output(output: str) -> list[GpuMetricSnapshot]:
+    """Parse multi-column `nvidia-smi` CSV load output into GPU snapshots."""
+    snapshots: list[GpuMetricSnapshot] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or "," not in line:
+            continue
+        index_raw, rest = line.split(",", 1)
+        index_token = index_raw.strip()
+        if not index_token.isdigit():
+            continue
+        right_parts = rest.rsplit(",", 7)
+        if len(right_parts) != 8:
+            continue
+
+        gpu_name = right_parts[0].strip()
+        if not gpu_name:
+            continue
+
+        parsed_fields: list[float | None] = []
+        valid_row = True
+        for raw_field in right_parts[1:]:
+            ok, parsed_val = _parse_optional_metric_float(raw_field)
+            if not ok:
+                valid_row = False
+                break
+            parsed_fields.append(parsed_val)
+        if not valid_row:
+            continue
+
+        util_gpu, util_mem, mem_used, mem_total, temp_c, power_draw, power_limit = (
+            parsed_fields
+        )
+        if util_gpu is None and mem_total is None:
+            continue
+
+        snapshots.append(
+            GpuMetricSnapshot(
+                gpu_index=int(index_token),
+                gpu_name=gpu_name,
+                utilization_gpu_pct=util_gpu,
+                utilization_memory_pct=util_mem,
+                memory_used_mib=mem_used,
+                memory_total_mib=mem_total,
+                temperature_c=temp_c,
+                power_draw_w=power_draw,
+                power_limit_w=power_limit,
+            )
+        )
+    return snapshots
+
+
 def parse_nvidia_smi_output(output: str) -> GpuHardwareInfo | None:
     """Parse `nvidia-smi --query-gpu=name,memory.total` CSV output."""
     for raw_line in output.splitlines():
@@ -258,7 +369,8 @@ def ensure_colab_ssh_key(ssh_dir: Path | None = None) -> Path:
     return pub_path
 
 
-def _is_gpu_session(session: SessionInfo) -> bool:
+def is_gpu_session(session: SessionInfo) -> bool:
+    """Return True if the Colab session has a GPU accelerator attached."""
     return (
         session.variant.strip().upper() == "GPU"
         or session.hardware.strip().upper() != "CPU"
@@ -273,7 +385,7 @@ def resolve_active_session(sessions: list[SessionInfo], requested: str) -> str:
     req = requested.strip()
     if not req or req.lower() == AUTO_SESSION_KEYWORD:
         for sess in sessions:
-            if _is_gpu_session(sess):
+            if is_gpu_session(sess):
                 return sess.name
         return sessions[0].name
 
@@ -284,7 +396,7 @@ def resolve_active_session(sessions: list[SessionInfo], requested: str) -> str:
     prefix_matches = [sess for sess in sessions if sess.name.startswith(f"{req}-")]
     if prefix_matches:
         for sess in prefix_matches:
-            if _is_gpu_session(sess):
+            if is_gpu_session(sess):
                 return sess.name
         return prefix_matches[0].name
 
@@ -412,21 +524,179 @@ class ColabCliRunner:
         *,
         timeout: float | None = None,
         stdin_text: str | None = None,
+        allow_force: bool = True,
     ) -> CommandResult:
-        """Run a remote command via `colab ssh`, retrying with `--force` on 429."""
+        """Run a remote command via `colab ssh`, optionally retrying with `--force`."""
         ensure_colab_ssh_key()
         result = self._run(
             ["ssh", "-s", session_name, "--", *remote_args],
             timeout=timeout,
             stdin_text=stdin_text,
         )
-        if result.returncode != 0 and _is_ssh_session_conflict(result.combined_output):
+        if (
+            allow_force
+            and result.returncode != 0
+            and _is_ssh_session_conflict(result.combined_output)
+        ):
             return self._run(
                 ["ssh", "--force", "-s", session_name, "--", *remote_args],
                 timeout=timeout,
                 stdin_text=stdin_text,
             )
         return result
+
+    def run_remote_python(
+        self,
+        session_name: str,
+        code: str,
+        *,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        """Execute Python code on the active Colab kernel via `colab exec`."""
+        exec_timeout = (
+            timeout if timeout is not None else DEFAULT_MONITOR_PROBE_TIMEOUT_SECONDS
+        )
+        return self._run(
+            ["exec", "-s", session_name, "--timeout", str(exec_timeout)],
+            stdin_text=code,
+            timeout=exec_timeout + 10.0,
+        )
+
+    def _query_gpu_metrics_via_exec(
+        self,
+        session_name: str,
+        *,
+        timeout: float,
+        ssh_conflict: bool,
+    ) -> GpuMetricsQueryResult:
+        """Query `nvidia-smi` metrics via Jupyter kernel `colab exec` fallback."""
+        try:
+            result = self.run_remote_python(
+                session_name,
+                REMOTE_NVIDIA_SMI_EXEC_SCRIPT,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return GpuMetricsQueryResult(
+                ok=False,
+                gpus=(),
+                transport=ProbeTransportEnum.EXEC,
+                ssh_conflict=ssh_conflict,
+                error=f"colab exec timed out after {timeout:.0f}s",
+            )
+        except RuntimeError as exc:
+            return GpuMetricsQueryResult(
+                ok=False,
+                gpus=(),
+                transport=ProbeTransportEnum.EXEC,
+                ssh_conflict=ssh_conflict,
+                error=str(exc),
+            )
+
+        if result.returncode != 0:
+            return GpuMetricsQueryResult(
+                ok=False,
+                gpus=(),
+                transport=ProbeTransportEnum.EXEC,
+                ssh_conflict=ssh_conflict,
+                error=_summarize_error(result.combined_output),
+            )
+
+        gpus = parse_gpu_metrics_output(result.combined_output)
+        if not gpus:
+            detail = (
+                _summarize_error(result.combined_output)
+                if result.combined_output
+                else "nvidia-smi returned no GPU rows"
+            )
+            return GpuMetricsQueryResult(
+                ok=False,
+                gpus=(),
+                transport=ProbeTransportEnum.EXEC,
+                ssh_conflict=ssh_conflict,
+                error=detail,
+            )
+        return GpuMetricsQueryResult(
+            ok=True,
+            gpus=tuple(gpus),
+            transport=ProbeTransportEnum.EXEC,
+            ssh_conflict=ssh_conflict,
+        )
+
+    def query_gpu_metrics(
+        self,
+        session_name: str,
+        *,
+        prefer_exec: bool = False,
+        timeout: float = DEFAULT_MONITOR_PROBE_TIMEOUT_SECONDS,
+    ) -> GpuMetricsQueryResult:
+        """Query GPU load metrics without `--force`, falling back to `colab exec`."""
+        if prefer_exec:
+            return self._query_gpu_metrics_via_exec(
+                session_name,
+                timeout=timeout,
+                ssh_conflict=False,
+            )
+
+        try:
+            result = self._run_ssh(
+                session_name,
+                [
+                    "nvidia-smi",
+                    f"--query-gpu={NVIDIA_SMI_METRICS_FIELDS}",
+                    "--format=csv,noheader,nounits",
+                ],
+                timeout=timeout,
+                allow_force=False,
+            )
+        except subprocess.TimeoutExpired:
+            return GpuMetricsQueryResult(
+                ok=False,
+                gpus=(),
+                transport=ProbeTransportEnum.SSH,
+                error=f"ssh nvidia-smi timed out after {timeout:.0f}s",
+            )
+        except RuntimeError as exc:
+            return GpuMetricsQueryResult(
+                ok=False,
+                gpus=(),
+                transport=ProbeTransportEnum.SSH,
+                error=str(exc),
+            )
+
+        if result.returncode == 0:
+            gpus = parse_gpu_metrics_output(result.combined_output)
+            if gpus:
+                return GpuMetricsQueryResult(
+                    ok=True,
+                    gpus=tuple(gpus),
+                    transport=ProbeTransportEnum.SSH,
+                )
+            detail = (
+                _summarize_error(result.combined_output)
+                if result.combined_output
+                else "nvidia-smi returned no GPU rows"
+            )
+            return GpuMetricsQueryResult(
+                ok=False,
+                gpus=(),
+                transport=ProbeTransportEnum.SSH,
+                error=detail,
+            )
+
+        if _is_ssh_session_conflict(result.combined_output):
+            return self._query_gpu_metrics_via_exec(
+                session_name,
+                timeout=timeout,
+                ssh_conflict=True,
+            )
+
+        return GpuMetricsQueryResult(
+            ok=False,
+            gpus=(),
+            transport=ProbeTransportEnum.SSH,
+            error=_summarize_error(result.combined_output),
+        )
 
     def query_gpu_hardware(self, session_name: str) -> GpuHardwareInfo | None:
         """Query actual GPU name and VRAM over SSH."""

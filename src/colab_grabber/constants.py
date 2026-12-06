@@ -44,6 +44,34 @@ HIGH_MEM_SUFFIX = "hm"
 COLAB_BINARY_NAME = "colab"
 COLAB_FALLBACK_RELPATH = ".local/bin/colab"
 
+DEFAULT_MONITOR_INTERVAL_SECONDS = 60.0
+MIN_MONITOR_INTERVAL_SECONDS = 5.0
+DEFAULT_MONITOR_PROBE_TIMEOUT_SECONDS = 30.0
+TUNNEL_MONITOR_INITIAL_DELAY_SECONDS = 5.0
+DEFAULT_METRICS_HOURS = 24.0
+DEFAULT_METRICS_LIMIT = 30
+DEFAULT_METRICS_DB_RELPATH = ".local/share/colab-gpu-grabber/gpu_metrics.db"
+ENV_COLAB_GRAB_DB_PATH = "COLAB_GRAB_DB_PATH"
+RETENTION_PRUNE_INTERVAL_SECONDS = 3600.0
+NVIDIA_SMI_METRICS_FIELDS = (
+    "index,name,utilization.gpu,utilization.memory,"
+    "memory.used,memory.total,temperature.gpu,power.draw,power.limit"
+)
+NVIDIA_SMI_NA_TOKENS: frozenset[str] = frozenset(
+    {"n/a", "[n/a]", "not supported", "[not supported]"}
+)
+REMOTE_NVIDIA_SMI_EXEC_SCRIPT = (
+    "import subprocess as _sp, sys as _sys\n"
+    f'_r = _sp.run(["nvidia-smi", "--query-gpu={NVIDIA_SMI_METRICS_FIELDS}", '
+    '"--format=csv,noheader,nounits"], capture_output=True, text=True, check=False)\n'
+    "if _r.stdout:\n"
+    "    print(_r.stdout, end='')\n"
+    "if _r.returncode != 0:\n"
+    "    if _r.stderr:\n"
+    "        print(_r.stderr, file=_sys.stderr, end='')\n"
+    "    _sys.exit(_r.returncode)\n"
+)
+
 
 def _compile_patterns(*patterns: str) -> tuple[re.Pattern[str], ...]:
     return tuple(re.compile(pat, re.IGNORECASE) for pat in patterns)

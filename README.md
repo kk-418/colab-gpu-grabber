@@ -78,3 +78,23 @@ colab-grab status
 # 释放当前活跃 GPU 会话，并自动禁用 workflow-console 中对应的凭据
 colab-grab stop -s auto
 ```
+
+### 5. GPU 负载监控与 SQLite 查询
+
+`colab-grab tunnel`（以及 `grab --auto`、`deploy-qwen4 --tunnel`）在隧道保活期间**默认每 60 秒**在后台采集一次远端 GPU 负载并写入 SQLite（可通过 `--no-monitor` 关闭，或通过 `--monitor-interval` 调整间隔）。遇到单 SSH 会话 429 限制时会自动回退到 `colab exec` 通道，不会打断当前隧道。
+
+```bash
+# 独立运行：每分钟采集一次当前活跃 GPU 会话并存入 SQLite
+colab-grab monitor
+
+# 单次采集 / 轮询全部活跃 GPU 会话 / 自定义保留天数
+colab-grab monitor --once
+colab-grab monitor --all-sessions -i 60 --retention-days 30
+
+# 查询最近 24 小时的聚合统计与明细（支持 JSON 输出）
+colab-grab metrics
+colab-grab metrics -s qwen4-a100-hm --hours 12 -n 50
+colab-grab metrics --json
+```
+
+默认 SQLite 数据库路径为 `~/.local/share/colab-gpu-grabber/gpu_metrics.db`，可通过 `--db-path` 参数或环境变量 `COLAB_GRAB_DB_PATH` 覆盖。

@@ -1,8 +1,10 @@
 """Configuration dataclasses and GPU target specification parser."""
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from colab_grabber.constants import (
+    AUTO_SESSION_KEYWORD,
     DEFAULT_DEPLOY_WAIT_SECONDS,
     DEFAULT_INTERVAL_SECONDS,
     DEFAULT_JITTER_SECONDS,
@@ -10,6 +12,8 @@ from colab_grabber.constants import (
     DEFAULT_MAX_CONCURRENCY,
     DEFAULT_MAX_MODEL_LEN,
     DEFAULT_MIN_CU,
+    DEFAULT_MONITOR_INTERVAL_SECONDS,
+    DEFAULT_MONITOR_PROBE_TIMEOUT_SECONDS,
     DEFAULT_QWEN4_MODEL,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_SESSION_NAME,
@@ -22,6 +26,7 @@ from colab_grabber.constants import (
     HIGH_MEM_SUFFIX,
     MAX_ALLOWED_CONCURRENCY,
     MIN_INTERVAL_SECONDS,
+    MIN_MONITOR_INTERVAL_SECONDS,
 )
 from colab_grabber.enums import HIGH_MEM_SUPPORTED_ACCELERATORS, AcceleratorEnum
 
@@ -206,3 +211,35 @@ class WorkflowConsoleConfig:
             raise ValueError("priority must be >= 0.")
         if self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be > 0.")
+
+
+@dataclass(frozen=True)
+class MonitorConfig:
+    """Configuration controlling periodic Colab GPU load monitoring."""
+
+    session_name: str = AUTO_SESSION_KEYWORD
+    all_sessions: bool = False
+    interval_seconds: float = DEFAULT_MONITOR_INTERVAL_SECONDS
+    probe_timeout_seconds: float = DEFAULT_MONITOR_PROBE_TIMEOUT_SECONDS
+    db_path: Path | None = None
+    retention_days: int | None = None
+    max_samples: int | None = None
+    initial_delay_seconds: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.all_sessions and not self.session_name.strip():
+            raise ValueError(
+                "session_name cannot be empty unless all_sessions is True."
+            )
+        if self.interval_seconds < MIN_MONITOR_INTERVAL_SECONDS:
+            raise ValueError(
+                f"interval_seconds must be >= {MIN_MONITOR_INTERVAL_SECONDS:.0f}s."
+            )
+        if self.probe_timeout_seconds <= 0:
+            raise ValueError("probe_timeout_seconds must be > 0.")
+        if self.retention_days is not None and self.retention_days <= 0:
+            raise ValueError("retention_days must be > 0 when provided.")
+        if self.max_samples is not None and self.max_samples <= 0:
+            raise ValueError("max_samples must be > 0 when provided.")
+        if self.initial_delay_seconds < 0:
+            raise ValueError("initial_delay_seconds must be >= 0.")
