@@ -13,10 +13,26 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 45.0
 DEFAULT_VLLM_PORT = 8000
 DEFAULT_QWEN4_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
 DEFAULT_MAX_MODEL_LEN = 131072
-DEFAULT_DEPLOY_WAIT_SECONDS = 480
+DEFAULT_DEPLOY_WAIT_SECONDS = 900
 DEFAULT_WEBHOOK_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_CONCURRENCY = 3
 MAX_ALLOWED_CONCURRENCY = 4
+
+AUTO_SESSION_KEYWORD = "auto"
+DEFAULT_WORKFLOW_CONSOLE_URL = "http://127.0.0.1:5051"
+DEFAULT_WF_CREDENTIAL_NAME = "qwen-colab"
+DEFAULT_WF_MAX_CONCURRENCY = 4
+DEFAULT_WF_PRIORITY = 100
+DEFAULT_WF_TIMEOUT_SECONDS = 15.0
+DEFAULT_WF_ENGINE = "qwen"
+DEFAULT_QWEN4_EFFORTS: tuple[str, ...] = ("low", "high", "xhigh")
+DEFAULT_QWEN4_DEFAULT_EFFORT = "high"
+
+VLLM_NIGHTLY_INDEX_URL = "https://wheels.vllm.ai/nightly"
+MIN_TRANSFORMERS_SPEC = "transformers>=5.26.0"
+
+SSH_KEY_CANDIDATES: tuple[str, ...] = ("id_ed25519.pub", "id_ecdsa.pub")
+SSH_DEFAULT_KEY_NAME = "id_ed25519"
 
 RATE_LIMIT_BACKOFF_MULTIPLIER = 2.0
 TUNNEL_RECONNECT_DELAY_SECONDS = 3.0
@@ -27,6 +43,7 @@ ENV_COLAB_REQUEST_TIMEOUT = "COLAB_CLI_REQUEST_TIMEOUT"
 HIGH_MEM_SUFFIX = "hm"
 COLAB_BINARY_NAME = "colab"
 COLAB_FALLBACK_RELPATH = ".local/bin/colab"
+
 
 def _compile_patterns(*patterns: str) -> tuple[re.Pattern[str], ...]:
     return tuple(re.compile(pat, re.IGNORECASE) for pat in patterns)
@@ -74,6 +91,12 @@ UNAVAILABLE_PATTERNS: tuple[re.Pattern[str], ...] = _compile_patterns(
     r"\breadtimeout\b",
     r"\bread timed out\b",
     r"\btimed out\b",
+)
+SSH_ALREADY_ACTIVE_PATTERNS: tuple[re.Pattern[str], ...] = _compile_patterns(
+    r"already-active ssh session",
+    r"ssh session limit reached",
+    r"\bhttp\s*429\b",
+    r"retry with `--force`",
 )
 
 # Regex patterns for parsing `colab usage`, `colab sessions`, and `nvidia-smi`.

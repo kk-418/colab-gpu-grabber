@@ -54,9 +54,7 @@ class FakeRunner:
         del session_name, request_timeout
         self.assigned_targets.append(target)
         outcome = (
-            self.outcomes.pop(0)
-            if self.outcomes
-            else AttemptOutcomeEnum.UNAVAILABLE
+            self.outcomes.pop(0) if self.outcomes else AttemptOutcomeEnum.UNAVAILABLE
         )
         return AssignAttemptResult(
             target=target,
@@ -129,18 +127,23 @@ def test_grabber_rotates_after_503_and_notifies_on_success() -> None:
         outcomes=[
             AttemptOutcomeEnum.UNAVAILABLE,  # G4 round 1
             AttemptOutcomeEnum.UNAVAILABLE,  # H100 round 1
-            AttemptOutcomeEnum.SUCCESS,      # G4 round 2
+            AttemptOutcomeEnum.SUCCESS,  # G4 round 2
         ],
         hardware_sequence=[
             GpuHardwareInfo(name="NVIDIA RTX PRO 6000", memory_mib=97871.0)
         ],
     )
+
+    def record_notify(title: str, message: str) -> bool:
+        notifications.append((title, message))
+        return True
+
     grabber = GpuGrabber(
         runner,
         console=_silent_console(),
         sleep_fn=sleeps.append,
         jitter_fn=lambda _: 0.0,
-        macos_notify_fn=lambda t, m: notifications.append((t, m)) or True,
+        macos_notify_fn=record_notify,
     )
     cfg = GrabConfig(
         targets=(
@@ -302,9 +305,7 @@ class ConcurrentFakeRunner:
         with self._lock:
             self.assigned_sessions.append((session_name, target.label))
             queue = self._outcomes.get(target.label, [])
-            outcome = (
-                queue.pop(0) if queue else AttemptOutcomeEnum.UNAVAILABLE
-            )
+            outcome = queue.pop(0) if queue else AttemptOutcomeEnum.UNAVAILABLE
         return AssignAttemptResult(
             target=target,
             outcome=outcome,

@@ -8,8 +8,14 @@ from rich.panel import Panel
 from rich.table import Table
 
 from colab_grabber import __version__
-from colab_grabber.config import DeployConfig, GrabConfig, parse_gpu_targets
+from colab_grabber.config import (
+    DeployConfig,
+    GrabConfig,
+    WorkflowConsoleConfig,
+    parse_gpu_targets,
+)
 from colab_grabber.constants import (
+    AUTO_SESSION_KEYWORD,
     DEFAULT_DEPLOY_WAIT_SECONDS,
     DEFAULT_GPU_SPEC,
     DEFAULT_INTERVAL_SECONDS,
@@ -22,15 +28,23 @@ from colab_grabber.constants import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_SESSION_NAME,
     DEFAULT_VLLM_PORT,
+    DEFAULT_WF_CREDENTIAL_NAME,
+    DEFAULT_WORKFLOW_CONSOLE_URL,
     MAX_ALLOWED_CONCURRENCY,
 )
 from colab_grabber.deployer import deploy_qwen4, generate_api_key, run_ssh_tunnel
 from colab_grabber.enums import NVFP4_CAPABLE_ACCELERATORS, AcceleratorEnum
 from colab_grabber.grabber import GpuGrabber, GrabReport
+from colab_grabber.notifier import notify_macos
 from colab_grabber.runner import (
     ColabBinaryNotFoundError,
     ColabCliRunner,
     GpuHardwareInfo,
+    resolve_active_session,
+)
+from colab_grabber.workflow_console import (
+    disable_workflow_console_credential,
+    sync_workflow_console,
 )
 
 app = typer.Typer(
@@ -88,6 +102,32 @@ def _print_grab_success(report: GrabReport, port: int) -> None:
     _console.print(Panel(summary, title="Colab GPU Ready", border_style="green"))
 
 
+def _resolve_session_arg(runner: ColabCliRunner, requested: str) -> str:
+    req = requested.strip()
+    if req and req.lower() != AUTO_SESSION_KEYWORD:
+        try:
+            sessions = runner.list_sessions()
+        except RuntimeError:
+            return req
+        if not sessions:
+            return req
+        try:
+            return resolve_active_session(sessions, req)
+        except ValueError as exc:
+            _console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from exc
+
+    try:
+        sessions = runner.list_sessions()
+        resolved = resolve_active_session(sessions, req or AUTO_SESSION_KEYWORD)
+    except (RuntimeError, ValueError) as exc:
+        _console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    _console.print(f"[cyan]自动选中活跃 Colab 会话: {resolved}[/cyan]")
+    return resolved
+
+
 def _print_qwen_code_usage(
     session_name: str,
     model: str,
@@ -108,6 +148,82 @@ def _print_qwen_code_usage(
         f"  colab-grab stop -s {session_name}"
     )
     _console.print(Panel(usage_text, title="Qwen Code 接入指南", border_style="cyan"))
+
+
+def _deploy_and_wire_pipeline(
+    runner: ColabCliRunner,
+    deploy_cfg: DeployConfig,
+    *,
+    local_port: int,
+    hardware_label: str | None,
+    wf_config: WorkflowConsoleConfig | None,
+    notify: bool,
+    start_tunnel: bool,
+) -> None:
+    _console.print(
+        f"[cyan]正在会话 '{deploy_cfg.session_name}' 部署 {deploy_cfg.model} "
+        f"(nvfp4_kv={deploy_cfg.enable_nvfp4}, wait={deploy_cfg.wait_ready_seconds}s)，"
+        "首次下载约需 5-12 分钟...[/cyan]"
+    )
+    result = deploy_qwen4(runner, deploy_cfg)
+    if result.returncode != 0:
+        _console.print(
+            f"[red]vLLM 部署失败 (exit={result.returncode}):\n"
+            f"{result.combined_output}[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    if wf_config is not None:
+        sync_res = sync_workflow_console(
+            wf_config,
+            model=deploy_cfg.model,
+            api_key=deploy_cfg.api_key,
+            local_port=local_port,
+            hardware_label=hardware_label,
+        )
+        if sync_res.ok:
+            wf_panel = (
+                f"[bold green]workflow-console 已同步[/bold green]\n"
+                f"凭据名称: [cyan]{sync_res.credential_name}[/cyan] "
+                f"({sync_res.credential_id})\n"
+                f"模型: [yellow]{sync_res.model_id}[/yellow]\n"
+                f"端点: {sync_res.base_url}\n"
+                f"状态: {sync_res.detail}"
+            )
+            _console.print(
+                Panel(wf_panel, title="Workflow Console Sync", border_style="green")
+            )
+        else:
+            _console.print(
+                f"[yellow]workflow-console 同步跳过/失败（不影响服务）: "
+                f"{sync_res.detail}[/yellow]"
+            )
+
+    _print_qwen_code_usage(
+        session_name=deploy_cfg.session_name,
+        model=deploy_cfg.model,
+        port=local_port,
+        api_key=deploy_cfg.api_key,
+    )
+
+    if notify:
+        notify_macos(
+            "Qwen4 服务已就绪",
+            f"会话 {deploy_cfg.session_name} ({deploy_cfg.model}) "
+            f"已启动，端口 {local_port}",
+        )
+
+    if start_tunnel:
+        code = run_ssh_tunnel(
+            colab_binary=runner.colab_binary,
+            session_name=deploy_cfg.session_name,
+            local_port=local_port,
+            remote_port=deploy_cfg.port,
+            auto_reconnect=True,
+            console=_console,
+        )
+        if code != 0:
+            raise typer.Exit(code=code)
 
 
 @app.command()
@@ -192,14 +308,29 @@ def grab(
             help=f"并发模式每批最大并发数 (1-{MAX_ALLOWED_CONCURRENCY})",
         ),
     ] = DEFAULT_MAX_CONCURRENCY,
+    auto: Annotated[
+        bool,
+        typer.Option(
+            "--auto",
+            help="抢卡后全自动执行：部署 Qwen4 + 同步 workflow-console + 保活 SSH 隧道",
+        ),
+    ] = False,
     deploy_qwen4_flag: Annotated[
         bool,
         typer.Option("--deploy-qwen4", help="抢到卡后自动安装并启动 Qwen4 vLLM"),
+    ] = False,
+    tunnel_flag: Annotated[
+        bool,
+        typer.Option("--tunnel/--no-tunnel", help="部署完成后自动拉起并保活 SSH 隧道"),
     ] = False,
     port: Annotated[
         int,
         typer.Option("-p", "--port", help="远端 vLLM 服务端口"),
     ] = DEFAULT_VLLM_PORT,
+    local_port: Annotated[
+        int | None,
+        typer.Option("--local-port", help="本机隧道端口（默认与 --port 一致）"),
+    ] = None,
     max_model_len: Annotated[
         int,
         typer.Option("--max-model-len", help="vLLM 上下文长度上限"),
@@ -208,12 +339,34 @@ def grab(
         str | None,
         typer.Option("--api-key", help="vLLM API Key（开启 --deploy-qwen4 时生效）"),
     ] = None,
+    wait_ready: Annotated[
+        int,
+        typer.Option("--wait-ready", help="等待 vLLM 就绪最长秒数"),
+    ] = DEFAULT_DEPLOY_WAIT_SECONDS,
+    sync_wf: Annotated[
+        bool,
+        typer.Option(
+            "--sync-workflow-console/--no-sync-workflow-console",
+            help="部署完成后自动注册/更新 workflow-console 模型与凭据",
+        ),
+    ] = True,
+    wf_url: Annotated[
+        str,
+        typer.Option("--wf-url", help="workflow-console API 地址"),
+    ] = DEFAULT_WORKFLOW_CONSOLE_URL,
+    wf_credential_name: Annotated[
+        str,
+        typer.Option("--wf-credential-name", help="workflow-console 凭据名称"),
+    ] = DEFAULT_WF_CREDENTIAL_NAME,
     colab_bin: Annotated[
         str | None,
         typer.Option("--colab-bin", help="显式指定 colab CLI 可执行文件路径"),
     ] = None,
 ) -> None:
-    """按优先级轮询申请 Colab GPU，支持退避、显存校验与提醒。"""
+    """按优先级轮询申请 Colab GPU，支持退避、显存校验与全自动部署。"""
+    should_deploy = auto or deploy_qwen4_flag or tunnel_flag
+    should_tunnel = auto or tunnel_flag
+    eff_local_port = local_port if local_port is not None else port
     try:
         targets = parse_gpu_targets(gpus)
         config = GrabConfig(
@@ -234,6 +387,13 @@ def grab(
             concurrent=concurrent,
             max_concurrency=max_concurrency,
         )
+        wf_config = (
+            WorkflowConsoleConfig(base_url=wf_url, credential_name=wf_credential_name)
+            if (should_deploy and sync_wf)
+            else None
+        )
+        if not (1 <= eff_local_port <= 65535):
+            raise ValueError("local_port must be between 1 and 65535.")
     except ValueError as exc:
         _console.print(f"[red]参数错误: {exc}[/red]")
         raise typer.Exit(code=2) from exc
@@ -250,9 +410,9 @@ def grab(
         _console.print(f"[red]抢卡结束（未成功）: {report.stop_reason}[/red]")
         raise typer.Exit(code=1)
 
-    _print_grab_success(report, port=port)
+    _print_grab_success(report, port=eff_local_port)
 
-    if deploy_qwen4_flag:
+    if should_deploy:
         chosen_key = api_key if api_key is not None else generate_api_key()
         enable_nvfp4 = _infer_nvfp4_support(
             report.target.accelerator if report.target else None,
@@ -265,23 +425,21 @@ def grab(
             max_model_len=max_model_len,
             api_key=chosen_key,
             enable_nvfp4=enable_nvfp4,
+            wait_ready_seconds=wait_ready,
         )
-        _console.print(
-            f"[cyan]正在远端部署 {deploy_cfg.model} "
-            f"(nvfp4_kv={deploy_cfg.enable_nvfp4})，首次下载约需 3-6 分钟...[/cyan]"
+        hw_label = (
+            report.hardware.name
+            if report.hardware is not None
+            else (report.target.label if report.target is not None else None)
         )
-        result = deploy_qwen4(runner, deploy_cfg)
-        if result.returncode != 0:
-            _console.print(
-                f"[red]vLLM 部署失败 (exit={result.returncode}):\n"
-                f"{result.combined_output}[/red]"
-            )
-            raise typer.Exit(code=1)
-        _print_qwen_code_usage(
-            session_name=report.session_name,
-            model=deploy_cfg.model,
-            port=deploy_cfg.port,
-            api_key=chosen_key,
+        _deploy_and_wire_pipeline(
+            runner,
+            deploy_cfg,
+            local_port=eff_local_port,
+            hardware_label=hw_label,
+            wf_config=wf_config,
+            notify=notify,
+            start_tunnel=should_tunnel,
         )
 
 
@@ -289,8 +447,12 @@ def grab(
 def deploy_qwen4_cmd(
     session: Annotated[
         str,
-        typer.Option("-s", "--session", help="已运行的 Colab 会话名称"),
-    ] = DEFAULT_SESSION_NAME,
+        typer.Option(
+            "-s",
+            "--session",
+            help="已运行的 Colab 会话名称（auto 表示自动选择当前活跃 GPU 会话）",
+        ),
+    ] = AUTO_SESSION_KEYWORD,
     model: Annotated[
         str,
         typer.Option("-m", "--model", help="HuggingFace 模型 ID"),
@@ -299,6 +461,10 @@ def deploy_qwen4_cmd(
         int,
         typer.Option("-p", "--port", help="远端 vLLM 监听端口"),
     ] = DEFAULT_VLLM_PORT,
+    local_port: Annotated[
+        int | None,
+        typer.Option("--local-port", help="本机隧道端口（默认与 --port 一致）"),
+    ] = None,
     max_model_len: Annotated[
         int,
         typer.Option("--max-model-len", help="上下文长度上限"),
@@ -318,6 +484,29 @@ def deploy_qwen4_cmd(
         int,
         typer.Option("--wait-ready", help="等待 vLLM 就绪最长秒数"),
     ] = DEFAULT_DEPLOY_WAIT_SECONDS,
+    sync_wf: Annotated[
+        bool,
+        typer.Option(
+            "--sync-workflow-console/--no-sync-workflow-console",
+            help="部署完成后自动注册/更新 workflow-console 模型与凭据",
+        ),
+    ] = True,
+    wf_url: Annotated[
+        str,
+        typer.Option("--wf-url", help="workflow-console API 地址"),
+    ] = DEFAULT_WORKFLOW_CONSOLE_URL,
+    wf_credential_name: Annotated[
+        str,
+        typer.Option("--wf-credential-name", help="workflow-console 凭据名称"),
+    ] = DEFAULT_WF_CREDENTIAL_NAME,
+    tunnel_flag: Annotated[
+        bool,
+        typer.Option("--tunnel/--no-tunnel", help="部署完成后自动拉起并保活 SSH 隧道"),
+    ] = False,
+    notify: Annotated[
+        bool,
+        typer.Option("--notify/--no-notify", help="部署完成后发送 macOS 桌面通知"),
+    ] = True,
     colab_bin: Annotated[
         str | None,
         typer.Option("--colab-bin", help="显式指定 colab CLI 可执行文件路径"),
@@ -325,18 +514,20 @@ def deploy_qwen4_cmd(
 ) -> None:
     """在已有的 Colab 会话上一键安装并启动 Qwen4 vLLM 服务。"""
     runner = _create_runner(colab_bin)
+    resolved_session = _resolve_session_arg(runner, session)
     chosen_key = api_key if api_key is not None else generate_api_key()
+    eff_local_port = local_port if local_port is not None else port
 
     hardware: GpuHardwareInfo | None = None
     if nvfp4 is None:
-        hardware = runner.query_gpu_hardware(session)
+        hardware = runner.query_gpu_hardware(resolved_session)
         enable_nvfp4 = _infer_nvfp4_support(None, hardware)
     else:
         enable_nvfp4 = nvfp4
 
     try:
         config = DeployConfig(
-            session_name=session,
+            session_name=resolved_session,
             model=model,
             port=port,
             max_model_len=max_model_len,
@@ -344,28 +535,30 @@ def deploy_qwen4_cmd(
             enable_nvfp4=enable_nvfp4,
             wait_ready_seconds=wait_ready,
         )
+        wf_config = (
+            WorkflowConsoleConfig(base_url=wf_url, credential_name=wf_credential_name)
+            if sync_wf
+            else None
+        )
+        if not (1 <= eff_local_port <= 65535):
+            raise ValueError("local_port must be between 1 and 65535.")
     except ValueError as exc:
         _console.print(f"[red]参数错误: {exc}[/red]")
         raise typer.Exit(code=2) from exc
 
     hw_desc = f"{hardware.name} ({hardware.memory_gb:.1f} GB)" if hardware else "未知"
     _console.print(
-        f"[cyan]开始在会话 '{session}' (GPU: {hw_desc}) 部署 {config.model} "
+        f"[cyan]开始在会话 '{resolved_session}' (GPU: {hw_desc}) 部署 {config.model} "
         f"[nvfp4_kv={config.enable_nvfp4}]...[/cyan]"
     )
-    result = deploy_qwen4(runner, config)
-    if result.returncode != 0:
-        _console.print(
-            f"[red]vLLM 部署失败 (exit={result.returncode}):\n"
-            f"{result.combined_output}[/red]"
-        )
-        raise typer.Exit(code=1)
-
-    _print_qwen_code_usage(
-        session_name=session,
-        model=config.model,
-        port=config.port,
-        api_key=chosen_key,
+    _deploy_and_wire_pipeline(
+        runner,
+        config,
+        local_port=eff_local_port,
+        hardware_label=hardware.name if hardware is not None else None,
+        wf_config=wf_config,
+        notify=notify,
+        start_tunnel=tunnel_flag,
     )
 
 
@@ -373,8 +566,12 @@ def deploy_qwen4_cmd(
 def tunnel(
     session: Annotated[
         str,
-        typer.Option("-s", "--session", help="Colab 会话名称"),
-    ] = DEFAULT_SESSION_NAME,
+        typer.Option(
+            "-s",
+            "--session",
+            help="Colab 会话名称（auto 表示自动选择当前活跃 GPU 会话）",
+        ),
+    ] = AUTO_SESSION_KEYWORD,
     local_port: Annotated[
         int,
         typer.Option("-p", "--port", "--local-port", help="本地转发端口"),
@@ -387,6 +584,10 @@ def tunnel(
         bool,
         typer.Option("--reconnect/--no-reconnect", help="断线后自动重连"),
     ] = True,
+    force: Annotated[
+        bool,
+        typer.Option("--force/--no-force", help="首次连接时清理远端僵死 SSH 会话"),
+    ] = False,
     colab_bin: Annotated[
         str | None,
         typer.Option("--colab-bin", help="显式指定 colab CLI 可执行文件路径"),
@@ -394,12 +595,14 @@ def tunnel(
 ) -> None:
     """建立并保活本机到 Colab 的 SSH 端口转发隧道。"""
     runner = _create_runner(colab_bin)
+    resolved_session = _resolve_session_arg(runner, session)
     code = run_ssh_tunnel(
         colab_binary=runner.colab_binary,
-        session_name=session,
+        session_name=resolved_session,
         local_port=local_port,
         remote_port=remote_port,
         auto_reconnect=reconnect,
+        force=force,
         console=_console,
     )
     if code != 0:
@@ -457,8 +660,33 @@ def status(
 def stop(
     session: Annotated[
         str,
-        typer.Option("-s", "--session", help="要停止并释放的会话名称"),
-    ] = DEFAULT_SESSION_NAME,
+        typer.Option(
+            "-s",
+            "--session",
+            help="要停止并释放的会话名称（auto 表示自动选择当前活跃 GPU 会话）",
+        ),
+    ] = AUTO_SESSION_KEYWORD,
+    port: Annotated[
+        int,
+        typer.Option(
+            "-p", "--port", help="本地隧道端口（用于匹配并禁用 workflow-console 凭据）"
+        ),
+    ] = DEFAULT_VLLM_PORT,
+    disable_wf: Annotated[
+        bool,
+        typer.Option(
+            "--disable-workflow-console/--no-disable-workflow-console",
+            help="停机后自动禁用 workflow-console 中对应的 Colab 凭据",
+        ),
+    ] = True,
+    wf_url: Annotated[
+        str,
+        typer.Option("--wf-url", help="workflow-console API 地址"),
+    ] = DEFAULT_WORKFLOW_CONSOLE_URL,
+    wf_credential_name: Annotated[
+        str,
+        typer.Option("--wf-credential-name", help="workflow-console 凭据名称"),
+    ] = DEFAULT_WF_CREDENTIAL_NAME,
     colab_bin: Annotated[
         str | None,
         typer.Option("--colab-bin", help="显式指定 colab CLI 可执行文件路径"),
@@ -466,10 +694,25 @@ def stop(
 ) -> None:
     """停止并销毁指定的 Colab 会话以停止扣费。"""
     runner = _create_runner(colab_bin)
-    result = runner.stop_session(session)
+    resolved_session = _resolve_session_arg(runner, session)
+    result = runner.stop_session(resolved_session)
     if result.returncode != 0:
         _console.print(
-            f"[red]停止会话 '{session}' 失败: {result.combined_output}[/red]"
+            f"[red]停止会话 '{resolved_session}' 失败: {result.combined_output}[/red]"
         )
         raise typer.Exit(code=1)
     _console.print(f"[green]{result.combined_output or '会话已停止并释放。'}[/green]")
+
+    if disable_wf:
+        try:
+            wf_cfg = WorkflowConsoleConfig(
+                base_url=wf_url, credential_name=wf_credential_name
+            )
+        except ValueError as exc:
+            _console.print(
+                f"[yellow]workflow-console 参数无效，跳过禁用: {exc}[/yellow]"
+            )
+            return
+        ok, detail = disable_workflow_console_credential(wf_cfg, local_port=port)
+        color = "green" if ok else "yellow"
+        _console.print(f"[{color}]{detail}[/{color}]")

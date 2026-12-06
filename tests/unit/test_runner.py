@@ -1,5 +1,6 @@
 """Unit tests for `colab` CLI output parsers and error classification."""
 
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,10 +12,13 @@ from colab_grabber.runner import (
     ColabBinaryNotFoundError,
     ColabCliRunner,
     CommandResult,
+    SessionInfo,
     classify_assign_error,
+    ensure_colab_ssh_key,
     parse_nvidia_smi_output,
     parse_sessions_output,
     parse_usage_output,
+    resolve_active_session,
     resolve_colab_binary,
 )
 
@@ -135,3 +139,107 @@ def test_try_assign_disables_internal_retries(tmp_path: Path) -> None:
         "COLAB_CLI_ASSIGN_RETRIES": "0",
         "COLAB_CLI_REQUEST_TIMEOUT": "40.0",
     }
+
+
+def test_resolve_active_session_variants() -> None:
+    sessions = [
+        SessionInfo(
+            name="cpu-box",
+            endpoint="ep1",
+            hardware="CPU",
+            shape="Standard",
+            variant="DEFAULT",
+        ),
+        SessionInfo(
+            name="qwen4-a100-hm",
+            endpoint="ep2",
+            hardware="A100",
+            shape="High-RAM",
+            variant="GPU",
+        ),
+    ]
+    assert resolve_active_session(sessions, "auto") == "qwen4-a100-hm"
+    assert resolve_active_session(sessions, "cpu-box") == "cpu-box"
+    assert resolve_active_session(sessions, "qwen4") == "qwen4-a100-hm"
+
+    with pytest.raises(ValueError, match="没有活跃"):
+        resolve_active_session([], "auto")
+    with pytest.raises(ValueError, match="未找到会话"):
+        resolve_active_session(sessions, "missing")
+
+
+def test_ensure_colab_ssh_key_existing_and_generated(tmp_path: Path) -> None:
+    ecdsa = tmp_path / "id_ecdsa.pub"
+    ecdsa.write_text("ecdsa-sha2-nistp256 AAAA\n")
+    assert ensure_colab_ssh_key(tmp_path) == ecdsa
+
+    gen_dir = tmp_path / "new_ssh"
+
+    def fake_keygen(
+        args: list[str],
+        *,
+        text: bool = True,
+        capture_output: bool = True,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        del text, capture_output, check
+        priv = Path(args[-1])
+        priv.write_text("PRIVATE")
+        priv.with_suffix(".pub").write_text("ssh-ed25519 AAAA test@local\n")
+        return subprocess.CompletedProcess(
+            args=args, returncode=0, stdout="", stderr=""
+        )
+
+    with patch("colab_grabber.runner.subprocess.run", side_effect=fake_keygen):
+        pub = ensure_colab_ssh_key(gen_dir)
+
+    assert pub == gen_dir / "id_ed25519.pub"
+    assert pub.is_file()
+
+
+def test_runner_ssh_retries_with_force_on_429(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "colab"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n")
+    fake_bin.chmod(0o755)
+    runner = ColabCliRunner(colab_binary=str(fake_bin))
+
+    calls: list[list[str]] = []
+
+    def fake_run(
+        args: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout: float | None = None,
+        stdin_text: str | None = None,
+    ) -> CommandResult:
+        del extra_env, timeout, stdin_text
+        calls.append(args)
+        if len(calls) == 1:
+            return CommandResult(
+                returncode=255,
+                stdout="",
+                stderr=(
+                    "[colab] Already-active SSH session (HTTP 429): "
+                    "retry with `--force`."
+                ),
+            )
+        return CommandResult(
+            returncode=0,
+            stdout="NVIDIA A100-SXM4-80GB, 81920\n",
+            stderr="",
+        )
+
+    with (
+        patch(
+            "colab_grabber.runner.ensure_colab_ssh_key",
+            return_value=tmp_path / "id_ed25519.pub",
+        ),
+        patch.object(runner, "_run", side_effect=fake_run),
+    ):
+        hw = runner.query_gpu_hardware("qwen4-a100-hm")
+
+    assert hw is not None
+    assert hw.name == "NVIDIA A100-SXM4-80GB"
+    assert len(calls) == 2
+    assert calls[0][:3] == ["ssh", "-s", "qwen4-a100-hm"]
+    assert calls[1][:4] == ["ssh", "--force", "-s", "qwen4-a100-hm"]

@@ -151,9 +151,7 @@ class GpuGrabber:
             else (target.label if target is not None else "Unknown GPU")
         )
         title = "Colab GPU 已就绪"
-        message = (
-            f"会话 {session_name} 已成功分配 {hw_label}（共 {attempts} 次尝试）"
-        )
+        message = f"会话 {session_name} 已成功分配 {hw_label}（共 {attempts} 次尝试）"
         if config.notify:
             self._notify_macos(title, message)
         if config.webhook_url:
@@ -661,10 +659,7 @@ class GpuGrabber:
                     return report
                 if not active_targets:
                     break
-                if (
-                    config.max_attempts is not None
-                    and attempts >= config.max_attempts
-                ):
+                if config.max_attempts is not None and attempts >= config.max_attempts:
                     return self._fail_report(
                         config.session_name,
                         attempts,

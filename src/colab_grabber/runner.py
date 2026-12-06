@@ -10,6 +10,7 @@ from pathlib import Path
 from colab_grabber.config import GpuTarget
 from colab_grabber.constants import (
     AUTH_ERROR_PATTERNS,
+    AUTO_SESSION_KEYWORD,
     COLAB_BINARY_NAME,
     COLAB_FALLBACK_RELPATH,
     ENV_COLAB_ASSIGN_RETRIES,
@@ -19,6 +20,9 @@ from colab_grabber.constants import (
     RATE_LIMITED_PATTERNS,
     REJECTED_PATTERNS,
     SESSION_LINE_RE,
+    SSH_ALREADY_ACTIVE_PATTERNS,
+    SSH_DEFAULT_KEY_NAME,
+    SSH_KEY_CANDIDATES,
     TOO_MANY_SESSIONS_PATTERNS,
     UNAVAILABLE_PATTERNS,
     USAGE_ASSIGNMENTS_RE,
@@ -205,6 +209,89 @@ def _summarize_error(output: str) -> str:
     return lines[-1][:180]
 
 
+def _is_ssh_session_conflict(output: str) -> bool:
+    """Return True if `colab ssh` failed due to an occupied SSH slot (HTTP 429)."""
+    return any(
+        pattern.search(output) is not None for pattern in SSH_ALREADY_ACTIVE_PATTERNS
+    )
+
+
+def ensure_colab_ssh_key(ssh_dir: Path | None = None) -> Path:
+    """Ensure an Ed25519/ECDSA SSH public key exists for `colab ssh`.
+
+    `google-colab-cli` rejects RSA keys and requires `id_ed25519.pub` or
+    `id_ecdsa.pub` in `~/.ssh`.
+    """
+    target_dir = ssh_dir if ssh_dir is not None else Path.home() / ".ssh"
+    for name in SSH_KEY_CANDIDATES:
+        candidate = target_dir / name
+        if candidate.is_file():
+            return candidate
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(target_dir, 0o700)
+    priv_path = target_dir / SSH_DEFAULT_KEY_NAME
+    pub_path = target_dir / f"{SSH_DEFAULT_KEY_NAME}.pub"
+    if not priv_path.exists():
+        completed = subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(priv_path)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if completed.returncode != 0 or not pub_path.is_file():
+            detail = (completed.stderr or completed.stdout).strip()
+            raise RuntimeError(f"无法生成 Ed25519 SSH 密钥: {detail}")
+    elif not pub_path.is_file():
+        completed = subprocess.run(
+            ["ssh-keygen", "-y", "-f", str(priv_path)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if completed.returncode != 0 or not completed.stdout.strip():
+            detail = (completed.stderr or completed.stdout).strip()
+            raise RuntimeError(f"无法从 {priv_path} 导出公钥: {detail}")
+        pub_path.write_text(completed.stdout.strip() + "\n", encoding="utf-8")
+        os.chmod(pub_path, 0o644)
+
+    return pub_path
+
+
+def _is_gpu_session(session: SessionInfo) -> bool:
+    return (
+        session.variant.strip().upper() == "GPU"
+        or session.hardware.strip().upper() != "CPU"
+    )
+
+
+def resolve_active_session(sessions: list[SessionInfo], requested: str) -> str:
+    """Resolve `requested` (or `auto`) to an active Colab session name."""
+    if not sessions:
+        raise ValueError("当前没有活跃的 Colab 会话。")
+
+    req = requested.strip()
+    if not req or req.lower() == AUTO_SESSION_KEYWORD:
+        for sess in sessions:
+            if _is_gpu_session(sess):
+                return sess.name
+        return sessions[0].name
+
+    for sess in sessions:
+        if sess.name == req:
+            return sess.name
+
+    prefix_matches = [sess for sess in sessions if sess.name.startswith(f"{req}-")]
+    if prefix_matches:
+        for sess in prefix_matches:
+            if _is_gpu_session(sess):
+                return sess.name
+        return prefix_matches[0].name
+
+    active_list = ", ".join(f"{sess.name}({sess.hardware})" for sess in sessions)
+    raise ValueError(f"未找到会话 '{req}'。当前活跃会话: {active_list}")
+
+
 class ColabCliRunner:
     """Executes `colab` subcommands via subprocess."""
 
@@ -318,14 +405,34 @@ class ColabCliRunner:
         """Stop and unassign an active session."""
         return self._run(["stop", "-s", session_name], timeout=45.0)
 
+    def _run_ssh(
+        self,
+        session_name: str,
+        remote_args: list[str],
+        *,
+        timeout: float | None = None,
+        stdin_text: str | None = None,
+    ) -> CommandResult:
+        """Run a remote command via `colab ssh`, retrying with `--force` on 429."""
+        ensure_colab_ssh_key()
+        result = self._run(
+            ["ssh", "-s", session_name, "--", *remote_args],
+            timeout=timeout,
+            stdin_text=stdin_text,
+        )
+        if result.returncode != 0 and _is_ssh_session_conflict(result.combined_output):
+            return self._run(
+                ["ssh", "--force", "-s", session_name, "--", *remote_args],
+                timeout=timeout,
+                stdin_text=stdin_text,
+            )
+        return result
+
     def query_gpu_hardware(self, session_name: str) -> GpuHardwareInfo | None:
         """Query actual GPU name and VRAM over SSH."""
-        result = self._run(
+        result = self._run_ssh(
+            session_name,
             [
-                "ssh",
-                "-s",
-                session_name,
-                "--",
                 "nvidia-smi",
                 "--query-gpu=name,memory.total",
                 "--format=csv,noheader,nounits",
@@ -343,8 +450,9 @@ class ColabCliRunner:
         timeout: float | None = None,
     ) -> CommandResult:
         """Execute a bash script over SSH on the target Colab runtime."""
-        return self._run(
-            ["ssh", "-s", session_name, "--", "bash", "-s"],
+        return self._run_ssh(
+            session_name,
+            ["bash", "-s"],
             stdin_text=script,
             timeout=timeout,
         )
