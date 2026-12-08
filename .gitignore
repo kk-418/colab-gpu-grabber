@@ -13,3 +13,4 @@ build/
 *.db-shm
 node_modules/
 web/dist/
+.rundeck.yml

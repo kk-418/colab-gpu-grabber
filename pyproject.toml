@@ -3,6 +3,7 @@ name = "colab-gpu-grabber"
 version = "0.1.0"
 description = "Responsible Google Colab GPU grabber and Qwen4 vLLM deployment CLI"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "typer>=0.15.0",

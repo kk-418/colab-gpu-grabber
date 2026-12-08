@@ -11,10 +11,12 @@
 
 ## 安装
 
-已提前安装官方 `google-colab-cli` 并完成登录：
+已提前安装官方 `google-colab-cli` 并完成登录，然后克隆仓库并安装：
 
 ```bash
-uv tool install --editable /path/to/colab-gpu-grabber
+git clone <your-repo-url>
+cd colab-gpu-grabber
+uv tool install --editable .
 ```
 
 ## 常用命令
@@ -101,8 +103,17 @@ colab-grab serve
 ```
 
 - **HTTP 接口**：`GET /api/v1/health`、`GET /api/v1/metrics`、`GET /api/v1/live`、`POST /api/v1/sample`。
-- **RunDeck 自动发现与一键启动**：仓库内置 [monitor-api/.rundeck.yml](monitor-api/.rundeck.yml) 与 [web/.rundeck.yml](web/.rundeck.yml)。在 RunDeck 的 `colab-gpu-grabber` 分组点击「重新扫描」即可自动发现并启动：
-  - `colab-monitor-api`（`:8788`，运行 `colab-grab serve`）
-  - `colab-monitor-web`（`:5178`，Vite + React + ECharts 实时 GPU 遥测面板）
+- **Web 监控面板**：进入 `web/` 目录即可启动本地 Vite + React + ECharts 实时 GPU 遥测面板（默认搭配 `colab-grab serve` 的 `:8788` 接口）：
+  ```bash
+  cd web && pnpm install && pnpm dev
+  ```
 
 默认 SQLite 数据库路径为 `~/.local/share/colab-gpu-grabber/gpu_metrics.db`，可通过 `--db-path` 参数或环境变量 `COLAB_GRAB_DB_PATH` 覆盖。
+
+## 免责声明
+
+本工具仅作为官方 `google-colab-cli` 的辅助封装，请在使用时严格遵守 Google Colab 服务条款，合理使用计算配额并保持退避与限流保护机制，切勿进行高频恶意请求或滥用资源。
+
+## License
+
+MIT
