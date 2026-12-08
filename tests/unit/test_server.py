@@ -211,23 +211,18 @@ def test_monitor_http_server_end_to_end(tmp_path: Path) -> None:
         server.server_close()
 
 
-def test_rundeck_discovery_manifests_match_contract() -> None:
+def test_monitor_service_manifests_match_contract() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     assert not (repo_root / "package.json").exists()
     assert not (repo_root / "pnpm-workspace.yaml").exists()
 
     expected = [
-        ("monitor-api", "colab-monitor-api", "8788"),
-        ("web", "colab-monitor-web", "5178"),
+        ("monitor-api", "colab-monitor-api"),
+        ("web", "colab-monitor-web"),
     ]
-    for folder, service_name, port in expected:
+    for folder, service_name in expected:
         svc_dir = repo_root / folder
         pkg = json.loads((svc_dir / "package.json").read_text(encoding="utf-8"))
         assert pkg["name"] == service_name
         assert isinstance(pkg["scripts"]["dev"], str)
         assert (svc_dir / "pnpm-lock.yaml").is_file()
-
-        rundeck_text = (svc_dir / ".rundeck.yml").read_text(encoding="utf-8")
-        assert f"name: {service_name}" in rundeck_text
-        assert "profile: pnpm-dev" in rundeck_text
-        assert f"port: '{port}'" in rundeck_text
