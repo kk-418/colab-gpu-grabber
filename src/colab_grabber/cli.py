@@ -17,7 +17,6 @@ from colab_grabber.config import (
     DeployConfig,
     GrabConfig,
     MonitorConfig,
-    WorkflowConsoleConfig,
     parse_gpu_targets,
 )
 from colab_grabber.constants import (
@@ -40,8 +39,6 @@ from colab_grabber.constants import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_SESSION_NAME,
     DEFAULT_VLLM_PORT,
-    DEFAULT_WF_CREDENTIAL_NAME,
-    DEFAULT_WORKFLOW_CONSOLE_URL,
     MAX_ALLOWED_CONCURRENCY,
     MIN_MONITOR_INTERVAL_SECONDS,
     TUNNEL_MONITOR_INITIAL_DELAY_SECONDS,
@@ -71,10 +68,6 @@ from colab_grabber.server import (
     MonitorServerConfig,
     build_server_monitor_config,
     run_monitor_server,
-)
-from colab_grabber.workflow_console import (
-    disable_workflow_console_credential,
-    sync_workflow_console,
 )
 
 app = typer.Typer(
@@ -241,8 +234,6 @@ def _deploy_and_wire_pipeline(
     deploy_cfg: DeployConfig,
     *,
     local_port: int,
-    hardware_label: str | None,
-    wf_config: WorkflowConsoleConfig | None,
     notify: bool,
     start_tunnel: bool,
     monitor_config: MonitorConfig | None = None,
@@ -259,32 +250,6 @@ def _deploy_and_wire_pipeline(
             f"{result.combined_output}[/red]"
         )
         raise typer.Exit(code=1)
-
-    if wf_config is not None:
-        sync_res = sync_workflow_console(
-            wf_config,
-            model=deploy_cfg.model,
-            api_key=deploy_cfg.api_key,
-            local_port=local_port,
-            hardware_label=hardware_label,
-        )
-        if sync_res.ok:
-            wf_panel = (
-                f"[bold green]workflow-console 已同步[/bold green]\n"
-                f"凭据名称: [cyan]{sync_res.credential_name}[/cyan] "
-                f"({sync_res.credential_id})\n"
-                f"模型: [yellow]{sync_res.model_id}[/yellow]\n"
-                f"端点: {sync_res.base_url}\n"
-                f"状态: {sync_res.detail}"
-            )
-            _console.print(
-                Panel(wf_panel, title="Workflow Console Sync", border_style="green")
-            )
-        else:
-            _console.print(
-                f"[yellow]workflow-console 同步跳过/失败（不影响服务）: "
-                f"{sync_res.detail}[/yellow]"
-            )
 
     _print_qwen_code_usage(
         session_name=deploy_cfg.session_name,
@@ -400,7 +365,7 @@ def grab(
         bool,
         typer.Option(
             "--auto",
-            help="抢卡后全自动执行：部署 Qwen4 + 同步 workflow-console + 保活 SSH 隧道",
+            help="抢卡后全自动执行：部署 Qwen4 + 保活 SSH 隧道",
         ),
     ] = False,
     deploy_qwen4_flag: Annotated[
@@ -431,21 +396,6 @@ def grab(
         int,
         typer.Option("--wait-ready", help="等待 vLLM 就绪最长秒数"),
     ] = DEFAULT_DEPLOY_WAIT_SECONDS,
-    sync_wf: Annotated[
-        bool,
-        typer.Option(
-            "--sync-workflow-console/--no-sync-workflow-console",
-            help="部署完成后自动注册/更新 workflow-console 模型与凭据",
-        ),
-    ] = True,
-    wf_url: Annotated[
-        str,
-        typer.Option("--wf-url", help="workflow-console API 地址"),
-    ] = DEFAULT_WORKFLOW_CONSOLE_URL,
-    wf_credential_name: Annotated[
-        str,
-        typer.Option("--wf-credential-name", help="workflow-console 凭据名称"),
-    ] = DEFAULT_WF_CREDENTIAL_NAME,
     monitor_flag: Annotated[
         bool,
         typer.Option(
@@ -490,11 +440,6 @@ def grab(
             concurrent=concurrent,
             max_concurrency=max_concurrency,
         )
-        wf_config = (
-            WorkflowConsoleConfig(base_url=wf_url, credential_name=wf_credential_name)
-            if (should_deploy and sync_wf)
-            else None
-        )
         if not (1 <= eff_local_port <= 65535):
             raise ValueError("local_port must be between 1 and 65535.")
         if should_tunnel and monitor_flag:
@@ -537,11 +482,6 @@ def grab(
             enable_nvfp4=enable_nvfp4,
             wait_ready_seconds=wait_ready,
         )
-        hw_label = (
-            report.hardware.name
-            if report.hardware is not None
-            else (report.target.label if report.target is not None else None)
-        )
         monitor_cfg = (
             _build_tunnel_monitor_config(
                 report.session_name,
@@ -556,8 +496,6 @@ def grab(
             runner,
             deploy_cfg,
             local_port=eff_local_port,
-            hardware_label=hw_label,
-            wf_config=wf_config,
             notify=notify,
             start_tunnel=should_tunnel,
             monitor_config=monitor_cfg,
@@ -605,21 +543,6 @@ def deploy_qwen4_cmd(
         int,
         typer.Option("--wait-ready", help="等待 vLLM 就绪最长秒数"),
     ] = DEFAULT_DEPLOY_WAIT_SECONDS,
-    sync_wf: Annotated[
-        bool,
-        typer.Option(
-            "--sync-workflow-console/--no-sync-workflow-console",
-            help="部署完成后自动注册/更新 workflow-console 模型与凭据",
-        ),
-    ] = True,
-    wf_url: Annotated[
-        str,
-        typer.Option("--wf-url", help="workflow-console API 地址"),
-    ] = DEFAULT_WORKFLOW_CONSOLE_URL,
-    wf_credential_name: Annotated[
-        str,
-        typer.Option("--wf-credential-name", help="workflow-console 凭据名称"),
-    ] = DEFAULT_WF_CREDENTIAL_NAME,
     tunnel_flag: Annotated[
         bool,
         typer.Option("--tunnel/--no-tunnel", help="部署完成后自动拉起并保活 SSH 隧道"),
@@ -671,11 +594,6 @@ def deploy_qwen4_cmd(
             enable_nvfp4=enable_nvfp4,
             wait_ready_seconds=wait_ready,
         )
-        wf_config = (
-            WorkflowConsoleConfig(base_url=wf_url, credential_name=wf_credential_name)
-            if sync_wf
-            else None
-        )
         if not (1 <= eff_local_port <= 65535):
             raise ValueError("local_port must be between 1 and 65535.")
         monitor_cfg = (
@@ -701,8 +619,6 @@ def deploy_qwen4_cmd(
         runner,
         config,
         local_port=eff_local_port,
-        hardware_label=hardware.name if hardware is not None else None,
-        wf_config=wf_config,
         notify=notify,
         start_tunnel=tunnel_flag,
         monitor_config=monitor_cfg,
@@ -1240,27 +1156,6 @@ def stop(
             help="要停止并释放的会话名称（auto 表示自动选择当前活跃 GPU 会话）",
         ),
     ] = AUTO_SESSION_KEYWORD,
-    port: Annotated[
-        int,
-        typer.Option(
-            "-p", "--port", help="本地隧道端口（用于匹配并禁用 workflow-console 凭据）"
-        ),
-    ] = DEFAULT_VLLM_PORT,
-    disable_wf: Annotated[
-        bool,
-        typer.Option(
-            "--disable-workflow-console/--no-disable-workflow-console",
-            help="停机后自动禁用 workflow-console 中对应的 Colab 凭据",
-        ),
-    ] = True,
-    wf_url: Annotated[
-        str,
-        typer.Option("--wf-url", help="workflow-console API 地址"),
-    ] = DEFAULT_WORKFLOW_CONSOLE_URL,
-    wf_credential_name: Annotated[
-        str,
-        typer.Option("--wf-credential-name", help="workflow-console 凭据名称"),
-    ] = DEFAULT_WF_CREDENTIAL_NAME,
     colab_bin: Annotated[
         str | None,
         typer.Option("--colab-bin", help="显式指定 colab CLI 可执行文件路径"),
@@ -1276,17 +1171,3 @@ def stop(
         )
         raise typer.Exit(code=1)
     _console.print(f"[green]{result.combined_output or '会话已停止并释放。'}[/green]")
-
-    if disable_wf:
-        try:
-            wf_cfg = WorkflowConsoleConfig(
-                base_url=wf_url, credential_name=wf_credential_name
-            )
-        except ValueError as exc:
-            _console.print(
-                f"[yellow]workflow-console 参数无效，跳过禁用: {exc}[/yellow]"
-            )
-            return
-        ok, detail = disable_workflow_console_credential(wf_cfg, local_port=port)
-        color = "green" if ok else "yellow"
-        _console.print(f"[{color}]{detail}[/{color}]")

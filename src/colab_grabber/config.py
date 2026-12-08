@@ -18,11 +18,6 @@ from colab_grabber.constants import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_SESSION_NAME,
     DEFAULT_VLLM_PORT,
-    DEFAULT_WF_CREDENTIAL_NAME,
-    DEFAULT_WF_MAX_CONCURRENCY,
-    DEFAULT_WF_PRIORITY,
-    DEFAULT_WF_TIMEOUT_SECONDS,
-    DEFAULT_WORKFLOW_CONSOLE_URL,
     HIGH_MEM_SUFFIX,
     MAX_ALLOWED_CONCURRENCY,
     MIN_INTERVAL_SECONDS,
@@ -188,29 +183,6 @@ class DeployConfig:
             raise ValueError("max_model_len must be > 0.")
         if self.wait_ready_seconds <= 0:
             raise ValueError("wait_ready_seconds must be > 0.")
-
-
-@dataclass(frozen=True)
-class WorkflowConsoleConfig:
-    """Configuration for registering Colab Qwen4 endpoints into workflow-console."""
-
-    base_url: str = DEFAULT_WORKFLOW_CONSOLE_URL
-    credential_name: str = DEFAULT_WF_CREDENTIAL_NAME
-    max_concurrency: int = DEFAULT_WF_MAX_CONCURRENCY
-    priority: int = DEFAULT_WF_PRIORITY
-    timeout_seconds: float = DEFAULT_WF_TIMEOUT_SECONDS
-
-    def __post_init__(self) -> None:
-        if not self.base_url.strip():
-            raise ValueError("workflow-console base_url cannot be empty.")
-        if not self.credential_name.strip():
-            raise ValueError("credential_name cannot be empty.")
-        if self.max_concurrency <= 0:
-            raise ValueError("max_concurrency must be > 0.")
-        if self.priority < 0:
-            raise ValueError("priority must be >= 0.")
-        if self.timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be > 0.")
 
 
 @dataclass(frozen=True)

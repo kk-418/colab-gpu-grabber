@@ -40,10 +40,10 @@ colab-grab grab -s qwen4 -g G4,H100,A100:hm --min-vram-gb 70 --concurrent
 colab-grab grab -s qwen4 -g G4,H100 -c -i 5
 ```
 
-### 2. 抢到卡后全自动部署 + 同步 workflow-console + 保活隧道
+### 2. 抢到卡后全自动部署 + 保活隧道
 
 ```bash
-# 推荐：抢卡 -> 自动校验/生成 Ed25519 SSH 密钥 -> 部署 Qwen4 -> 自动注册 workflow-console 凭据 -> 常驻保活 8000 隧道
+# 推荐：抢卡 -> 自动校验/生成 Ed25519 SSH 密钥 -> 部署 Qwen4 -> 常驻保活 8000 隧道
 colab-grab grab -s qwen4 -g G4,H100,A100:hm --min-vram-gb 70 -c -i 5 --auto
 ```
 
@@ -54,7 +54,6 @@ colab-grab grab -s qwen4 -g G4,H100 --deploy-qwen4
 colab-grab deploy-qwen4 -s auto -p 8000 --tunnel
 ```
 
-- `deploy-qwen4` 与 `--auto` 默认会在部署就绪后向 `http://127.0.0.1:5051` 注册 `qwen` / `Qwen/Qwen4-35B-A3B-FP8` 模型及加密凭据（`qwen-colab`，可通过 `--no-sync-workflow-console` 关闭）。
 - `A100` 等 Ampere GPU 会自动使用 `--kv-cache-dtype auto --attention-config.indexer_kv_dtype bf16`；`G4` / `H100` 自动启用 `nvfp4`。
 
 ### 3. 本地建立 SSH 端口转发并接入 Qwen Code
@@ -77,7 +76,7 @@ qwen
 
 ```bash
 colab-grab status
-# 释放当前活跃 GPU 会话，并自动禁用 workflow-console 中对应的凭据
+# 释放当前活跃 GPU 会话
 colab-grab stop -s auto
 ```
 
